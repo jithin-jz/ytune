@@ -3,6 +3,7 @@ package ui
 // The keyboard shortcuts. Change a value here to rebind that action.
 const (
 	keySearch      = "/"
+	keyLiked       = "l"
 	keyPause       = "space"
 	keyEnqueue     = "a"
 	keyRemove      = "d"
@@ -25,11 +26,12 @@ const (
 // kept short enough to fit a standard 80-column window.
 var helpItems = []struct{ key, label string }{
 	{keySearch, "search"},
+	{keyLiked, "liked"},
 	{keyPause, "pause"},
 	{keyEnqueue, "add"},
-	{keyRemove, "remove"},
+	{keyRemove, "del"},
 	{keyNext, "next"},
 	{keyPrevious, "back"},
-	{keyVolumeDown + " " + keyVolumeUp, "volume"},
+	{keyVolumeDown + " " + keyVolumeUp, "vol"},
 	{keyQuit, "quit"},
 }

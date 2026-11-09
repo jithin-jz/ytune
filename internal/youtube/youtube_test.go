@@ -17,6 +17,7 @@ import (
 // acts out the requested behavior instead of running the tests.
 const fakeMode = "YTUNE_FAKE_YTDLP"
 const fakeLog = "YTUNE_FAKE_LOG"
+const fakeExpire = "YTUNE_FAKE_EXPIRE"
 
 func TestMain(m *testing.M) {
 	if mode := os.Getenv(fakeMode); mode != "" {
@@ -34,6 +35,16 @@ func fakeYtDlp(mode string, args []string) int {
 		}
 	}
 	switch mode {
+	case "stream":
+		fmt.Print(`{"id":"abc","url":"https://cdn.example/a?expire=` + os.Getenv(fakeExpire) + `","http_headers":{"User-Agent":"UA"}}`)
+	case "nostream":
+		fmt.Print(`{"id":"abc"}`)
+	case "needsaccount":
+		if !slices.Contains(args, "--cookies-from-browser") {
+			fmt.Fprintln(os.Stderr, "ERROR: Sign in to confirm")
+			return 1
+		}
+		fmt.Print(`{"id":"abc","url":"https://cdn.example/private","entries":[{"id":"liked","title":"Liked song"}]}`)
 	case "search":
 		fmt.Print(`{"_type":"playlist","entries":[
 			{"id":"a","title":"Song A","channel":"Artist","duration":61.7},
@@ -129,6 +140,157 @@ func TestSearchTextCannotBeReadAsAnOption(t *testing.T) {
 	args := calls(t, log)[0]
 	if args[len(args)-1] != "ytsearch20:--exec evil" || args[len(args)-2] != "--" {
 		t.Fatalf("query should come after -- with its prefix: %v", args)
+	}
+}
+
+func setExpiry(t *testing.T, at time.Time) {
+	t.Helper()
+	t.Setenv(fakeExpire, fmt.Sprint(at.Unix()))
+}
+
+func TestLocateFindsAStreamWithoutDownloading(t *testing.T) {
+	client, log := newClient(t, "stream")
+	expires := time.Now().Add(6 * time.Hour)
+	setExpiry(t, expires)
+	audio, err := client.Locate(Track{ID: "abc", Title: "T"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("https://cdn.example/a?expire=%d", expires.Unix())
+	if !audio.Stream || audio.Location != want || audio.Headers["User-Agent"] != "UA" {
+		t.Fatalf("got %+v", audio)
+	}
+	if args := calls(t, log)[0]; !slices.Contains(args, "--dump-single-json") || slices.Contains(args, "--output") {
+		t.Fatalf("should only ask for the URL: %v", args)
+	}
+	if entries, _ := os.ReadDir(client.cacheDir); len(entries) != 0 {
+		t.Fatalf("wrote %v", entries)
+	}
+}
+
+func TestLocateRemembersAStreamUntilItIsAboutToExpire(t *testing.T) {
+	track := Track{ID: "abc", Title: "T"}
+
+	client, log := newClient(t, "stream")
+	setExpiry(t, time.Now().Add(6*time.Hour))
+	for range 2 {
+		if _, err := client.Locate(track); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(calls(t, log)); got != 1 {
+		t.Fatalf("a fresh URL was looked up %d times", got)
+	}
+
+	client, log = newClient(t, "stream")
+	setExpiry(t, time.Now().Add(time.Minute))
+	for range 2 {
+		if _, err := client.Locate(track); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(calls(t, log)); got != 2 {
+		t.Fatalf("an expiring URL was looked up %d times", got)
+	}
+}
+
+func TestLocatePrefersADownloadedFile(t *testing.T) {
+	client, log := newClient(t, "stream")
+	path := filepath.Join(client.cacheDir, "abc.webm")
+	if err := os.WriteFile(path, []byte("audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	audio, err := client.Locate(Track{ID: "abc", Title: "T"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if audio.Stream || audio.Location != path {
+		t.Fatalf("got %+v", audio)
+	}
+	if got := len(calls(t, log)); got != 0 {
+		t.Fatalf("yt-dlp ran %d times", got)
+	}
+}
+
+func TestLocateReportsAMissingStream(t *testing.T) {
+	client, _ := newClient(t, "nostream")
+	if _, err := client.Locate(Track{ID: "abc", Title: "My song"}); err == nil || !strings.Contains(err.Error(), "My song") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestStreamExpiryWithoutAParameterIsAssumed(t *testing.T) {
+	now := time.Now()
+	if got := streamExpiry("https://cdn.example/manifest.m3u8", now); !got.Equal(now.Add(defaultStreamLife)) {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestOrdinaryUseNeverSendsTheAccount(t *testing.T) {
+	client, log := newClient(t, "search")
+	client.UseAccount("edge:C:/profile/Default")
+	if _, err := client.Search("anything"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Resolve("https://youtu.be/x"); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range calls(t, log) {
+		if slices.Contains(args, "--cookies-from-browser") {
+			t.Fatalf("sent the account: %v", args)
+		}
+	}
+}
+
+func TestTheAccountIsUsedWhenYouTubeRefuses(t *testing.T) {
+	client, log := newClient(t, "needsaccount")
+	client.UseAccount("edge:C:/profile/Default")
+	audio, err := client.Locate(Track{ID: "abc", Title: "T"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if audio.Location != "https://cdn.example/private" {
+		t.Fatalf("got %+v", audio)
+	}
+	got := calls(t, log)
+	if len(got) != 2 || slices.Contains(got[0], "--cookies-from-browser") || !slices.Contains(got[1], "edge:C:/profile/Default") {
+		t.Fatalf("calls: %v", got)
+	}
+}
+
+func TestARefusalWithNoAccountIsReported(t *testing.T) {
+	client, log := newClient(t, "needsaccount")
+	if _, err := client.Locate(Track{ID: "abc", Title: "T"}); err == nil || !strings.Contains(err.Error(), "Sign in to confirm") {
+		t.Fatalf("got %v", err)
+	}
+	if got := len(calls(t, log)); got != 1 {
+		t.Fatalf("yt-dlp ran %d times", got)
+	}
+}
+
+func TestLikedNeedsAnAccount(t *testing.T) {
+	client, log := newClient(t, "needsaccount")
+	if _, err := client.Liked(); !errors.Is(err, ErrNotSignedIn) {
+		t.Fatalf("got %v", err)
+	}
+	if got := len(calls(t, log)); got != 0 {
+		t.Fatalf("yt-dlp ran %d times", got)
+	}
+}
+
+func TestLikedReadsTheAccountsPlaylist(t *testing.T) {
+	client, log := newClient(t, "needsaccount")
+	client.UseAccount("edge:C:/profile/Default")
+	tracks, err := client.Liked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tracks) != 1 || tracks[0].ID != "liked" {
+		t.Fatalf("got %+v", tracks)
+	}
+	args := calls(t, log)[0]
+	if args[len(args)-1] != likedMusicURL || !slices.Contains(args, "--cookies-from-browser") {
+		t.Fatalf("args: %v", args)
 	}
 }
 

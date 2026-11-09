@@ -23,15 +23,25 @@ var testTracks = []youtube.Track{
 
 type fakePlayer struct {
 	loaded   []string
+	headers  map[string]string
+	position float64
 	paused   bool
 	seeks    []float64
 	volume   int
 	finished bool
+	failed   bool
 	gone     bool
 	flaky    bool
 }
 
-func (p *fakePlayer) Load(path string)       { p.loaded = append(p.loaded, path) }
+func (p *fakePlayer) Load(path string) { p.loaded = append(p.loaded, path) }
+func (p *fakePlayer) LoadAt(path string, seconds float64) {
+	p.loaded = append(p.loaded, fmt.Sprintf("%s@%g", path, seconds))
+}
+func (p *fakePlayer) LoadStream(url string, headers map[string]string) {
+	p.loaded = append(p.loaded, url)
+	p.headers = headers
+}
 func (p *fakePlayer) Stop()                  {}
 func (p *fakePlayer) TogglePause()           { p.paused = !p.paused }
 func (p *fakePlayer) Seek(seconds float64)   { p.seeks = append(p.seeks, seconds) }
@@ -43,17 +53,40 @@ func (p *fakePlayer) Status() (player.Status, error) {
 	if p.flaky {
 		return player.Status{}, errors.New("mpv did not answer")
 	}
-	finished := p.finished
-	p.finished = false
-	return player.Status{Position: 10, Duration: 100, Paused: p.paused, Volume: p.volume, Finished: finished}, nil
+	finished, failed := p.finished, p.failed
+	p.finished, p.failed = false, false
+	position := 10.0
+	if p.position != 0 {
+		position = p.position
+	}
+	return player.Status{Position: position, Duration: 100, Paused: p.paused, Volume: p.volume, Finished: finished, Failed: failed}, nil
 }
 
 type fakeSource struct {
-	tracks   []youtube.Track
-	failing  map[string]bool
-	searches []string
-	fetched  []string
-	err      error
+	tracks     []youtube.Track
+	failing    map[string]bool
+	searches   []string
+	located    []string
+	fetched    []string
+	streaming  bool
+	noDownload bool
+	likedErr   error
+	err        error
+}
+
+func (s *fakeSource) Liked() ([]youtube.Track, error) {
+	return s.tracks[:1], s.likedErr
+}
+
+func (s *fakeSource) Locate(track youtube.Track) (youtube.Audio, error) {
+	s.located = append(s.located, track.ID)
+	if s.failing[track.ID] {
+		return youtube.Audio{}, fmt.Errorf("%s is unavailable", track.ID)
+	}
+	if s.streaming {
+		return youtube.Audio{Location: track.ID + ".stream", Stream: true, Headers: map[string]string{"User-Agent": "UA"}}, nil
+	}
+	return youtube.Audio{Location: track.ID + ".webm"}, nil
 }
 
 func (s *fakeSource) Search(query string) ([]youtube.Track, error) {
@@ -67,7 +100,7 @@ func (s *fakeSource) Resolve(string) ([]youtube.Track, error) {
 
 func (s *fakeSource) Fetch(track youtube.Track) (string, error) {
 	s.fetched = append(s.fetched, track.ID)
-	if s.failing[track.ID] {
+	if s.failing[track.ID] || s.noDownload {
 		return "", fmt.Errorf("%s is unavailable", track.ID)
 	}
 	return track.ID + ".webm", nil
@@ -204,12 +237,131 @@ func TestQueuePlaysOnWhenATrackFinishes(t *testing.T) {
 	h.wantLoaded("a.webm", "b.webm")
 }
 
-func TestTheNextTrackDownloadsAhead(t *testing.T) {
+func TestTheNextTrackIsFoundAhead(t *testing.T) {
 	h := newHarness(t, "")
 	h.search()
 	h.press("a", "down", "a")
-	if !slices.Equal(h.source.fetched, []string{"a", "b"}) {
-		t.Fatalf("fetched %v", h.source.fetched)
+	if !slices.Equal(h.source.located, []string{"a", "b"}) {
+		t.Fatalf("located %v", h.source.located)
+	}
+}
+
+func TestPlayingStreamsWithoutDownloading(t *testing.T) {
+	h := newHarness(t, "")
+	h.source.streaming = true
+	h.search()
+	h.press("enter")
+	h.wantLoaded("a.stream")
+	if h.player.headers["User-Agent"] != "UA" {
+		t.Fatalf("headers: %v", h.player.headers)
+	}
+	if len(h.source.fetched) != 0 {
+		t.Fatalf("downloaded %v", h.source.fetched)
+	}
+}
+
+func TestAStreamThatFailsIsDownloadedInstead(t *testing.T) {
+	h := newHarness(t, "")
+	h.source.streaming = true
+	h.search()
+	h.press("enter")
+	h.player.finished, h.player.failed = true, true
+	h.send(h.m.statusCmd()())
+	h.wantLoaded("a.stream", "a.webm")
+	if h.m.streaming {
+		t.Fatal("the download is a file, not a stream")
+	}
+}
+
+func TestAStreamCutOffMidSongResumesFromTheSamePlace(t *testing.T) {
+	h := newHarness(t, "")
+	h.source.streaming = true
+	h.search()
+	h.press("enter")
+	h.player.position = 42
+	h.send(h.m.statusCmd()())
+	h.finishTrack()
+	h.wantLoaded("a.stream", "a.webm@42")
+	if current, _ := h.m.playlist.Current(); current.ID != "a" {
+		t.Fatalf("moved on to %s", current.ID)
+	}
+}
+
+func TestAStreamThatReachesTheEndMovesOn(t *testing.T) {
+	h := newHarness(t, "")
+	h.source.streaming = true
+	h.search()
+	h.press("a", "down", "a")
+	h.player.position = 95
+	h.send(h.m.statusCmd()())
+	h.finishTrack()
+	h.wantLoaded("a.stream", "b.stream")
+	if len(h.source.fetched) != 0 {
+		t.Fatalf("downloaded %v", h.source.fetched)
+	}
+}
+
+func TestADownloadThatEndsEarlyIsNotRetried(t *testing.T) {
+	h := newHarness(t, "")
+	h.search()
+	h.press("a", "down", "a")
+	h.send(h.m.statusCmd()())
+	h.finishTrack()
+	h.wantLoaded("a.webm", "b.webm")
+	if len(h.source.fetched) != 0 {
+		t.Fatalf("downloaded %v", h.source.fetched)
+	}
+}
+
+func TestIfTheFallbackFailsTooTheSongIsSkipped(t *testing.T) {
+	h := newHarness(t, "")
+	h.source.streaming = true
+	h.source.noDownload = true
+	h.search()
+	h.press("a", "down", "a")
+	h.player.finished, h.player.failed = true, true
+	h.send(h.m.statusCmd()())
+	h.wantLoaded("a.stream", "b.stream")
+	if !h.m.noticeIsError || !strings.Contains(h.m.notice, "a is unavailable") {
+		t.Fatalf("notice: %q", h.m.notice)
+	}
+}
+
+func TestAPositionFromThePreviousSongIsNotUsed(t *testing.T) {
+	h := newHarness(t, "")
+	h.source.streaming = true
+	h.search()
+	h.press("enter")
+	h.player.position = 42
+	h.send(h.m.statusCmd()())
+	h.press("down", "enter")
+	h.player.finished, h.player.failed = true, true
+	h.send(h.m.statusCmd()())
+	h.wantLoaded("a.stream", "b.stream", "b.webm")
+}
+
+func TestLikedSongsFillTheResults(t *testing.T) {
+	h := newHarness(t, "")
+	h.press("esc", "l")
+	if h.m.resultsTitle != "Liked songs" || len(h.m.results.rows) != 1 {
+		t.Fatalf("title %q, rows %v", h.m.resultsTitle, h.m.results.rows)
+	}
+}
+
+func TestLikedSongsExplainWhenSignedOut(t *testing.T) {
+	h := newHarness(t, "")
+	h.source.likedErr = youtube.ErrNotSignedIn
+	h.press("esc", "l")
+	if !h.m.noticeIsError || !strings.Contains(h.m.notice, "ytune login") {
+		t.Fatalf("notice: %q", h.m.notice)
+	}
+}
+
+func TestTypingLInTheSearchBoxIsJustALetter(t *testing.T) {
+	h := newHarness(t, "")
+	h.press("l")
+	if h.m.input.Value() != "l" || h.m.resultsTitle == "Liked songs" {
+		t.Fatalf("value %q, title %q", h.m.input.Value(), h.m.resultsTitle)
 	}
 }
 

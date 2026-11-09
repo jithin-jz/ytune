@@ -33,9 +33,28 @@ ytune https://music.youtube.com/playlist?list=...   # open and queue a link
 Type in the search box and press `Enter`. You can also paste a video or playlist link
 there to add it to the queue.
 
+### Your YouTube account
+
+Signing in is optional. It lets you open your liked songs and private playlist links.
+
+```powershell
+ytune login     # sign in, in a browser window that ytune opens
+ytune logout    # remove the sign-in from this PC
+```
+
+`ytune login` opens YouTube Music in a separate Microsoft Edge window that doesn't
+share anything with your usual browser. Sign in there, then close the window. Your
+password goes straight to Google, and ytune never sees it. If your liked songs stop
+loading later, run `ytune login` again.
+
+ytune only uses your account for your liked songs and for things YouTube refuses to
+play without it. Ordinary searching and playing happen without it. ytune relies on
+unofficial access to YouTube, so consider using a spare Google account.
+
 | Key | Action |
 | --- | --- |
 | `/` | Go to the search box |
+| `l` | Show your liked songs |
 | `Esc` | Leave the search box |
 | `Tab` | Move between search, results and queue |
 | `Up` / `Down` | Move through a list |
@@ -50,18 +69,19 @@ there to add it to the queue.
 
 ## How it works
 
-ytune uses [yt-dlp](https://github.com/yt-dlp/yt-dlp) to find songs and download their
-audio, then plays the local file through a hidden [mpv](https://mpv.io/) process.
-[Deno](https://deno.com/) lets yt-dlp get past YouTube's download checks. The interface
+ytune uses [yt-dlp](https://github.com/yt-dlp/yt-dlp) to find songs and their audio
+streams, then plays the stream through a hidden [mpv](https://mpv.io/) process.
+[Deno](https://deno.com/) lets yt-dlp get past YouTube's checks. The interface
 is built with [Bubble Tea](https://github.com/charmbracelet/bubbletea).
 
 Each download is checked against a SHA-256 hash before it's installed, and ytune looks
 for a new version of yt-dlp once a day, because YouTube changes often. These programs
 aren't part of ytune and keep their own licenses.
 
-YouTube's checks take time, so a song you pick can take 15 seconds or so to start. The
-next song in the queue downloads while the current one plays, so it starts straight
-away. All audio is deleted when you quit.
+YouTube's checks take time, so a song you pick can take several seconds to start. The
+next song in the queue is looked up while the current one plays, so it starts straight
+away. If a stream fails or gets cut off, ytune downloads the song and carries on from
+the same place. Any downloaded audio is deleted when you quit.
 
 ## Customizing
 
@@ -82,8 +102,7 @@ programs again the next time it runs.
 
 ## Limitations
 
-- Private content such as liked songs and private playlists isn't supported yet, because
-  ytune doesn't use your YouTube login.
+- Signing in needs Microsoft Edge.
 - Automatic setup only works on Windows. The code also builds for Linux and macOS, where
   you'd install mpv, yt-dlp and Deno or Node.js yourself, but that hasn't been tested.
 - Song titles in scripts such as Hindi and Malayalam can look cramped, because of how

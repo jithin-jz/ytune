@@ -1,8 +1,11 @@
 package player
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -161,6 +164,72 @@ func TestAFileThatCannotPlayIsReportedSoTheQueueMovesOn(t *testing.T) {
 	p := startMpv(t)
 	p.Load(filepath.Join(t.TempDir(), "missing.webm"))
 	waitFor(t, p, "failure", func(s Status) bool { return s.Finished })
+}
+
+func TestOnlyATrackThatCouldNotPlayCountsAsFailed(t *testing.T) {
+	p := startMpv(t)
+	p.Load(writeSilence(t, 1))
+	if status := waitFor(t, p, "end of track", func(s Status) bool { return s.Finished }); status.Failed {
+		t.Fatal("a track that played to its end should not count as failed")
+	}
+	p.Load(filepath.Join(t.TempDir(), "missing.webm"))
+	if status := waitFor(t, p, "failure", func(s Status) bool { return s.Finished }); !status.Failed {
+		t.Fatal("a track that could not play should count as failed")
+	}
+}
+
+func TestLoadAtStartsPartWayThrough(t *testing.T) {
+	p := startMpv(t)
+	status := func() Status {
+		p.LoadAt(writeSilence(t, 30), 20)
+		return waitFor(t, p, "playback", playing)
+	}()
+	if status.Position < 19 {
+		t.Fatalf("started at %v", status.Position)
+	}
+}
+
+func TestLoadStreamPlaysAURLAndSendsItsHeaders(t *testing.T) {
+	data, err := os.ReadFile(writeSilence(t, 30))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type seen struct{ userAgent, language, mode string }
+	requests := make(chan seen, 16)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case requests <- seen{r.UserAgent(), r.Header.Get("Accept-Language"), r.Header.Get("Sec-Fetch-Mode")}:
+		default:
+		}
+		http.ServeContent(w, r, "a.wav", time.Time{}, bytes.NewReader(data))
+	}))
+	defer server.Close()
+
+	p := startMpv(t)
+	p.LoadStream(server.URL+"/a.wav", map[string]string{
+		"User-Agent":      "Agent, with a comma",
+		"Accept-Language": "en-us,en;q=0.5",
+		"Sec-Fetch-Mode":  "navigate",
+	})
+	waitFor(t, p, "playback", playing)
+	got := <-requests
+	want := seen{"Agent, with a comma", "en-us,en;q=0.5", "navigate"}
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestARejectedStreamCountsAsFailed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "expired", http.StatusForbidden)
+	}))
+	defer server.Close()
+
+	p := startMpv(t)
+	p.LoadStream(server.URL+"/a.wav", nil)
+	if status := waitFor(t, p, "failure", func(s Status) bool { return s.Finished }); !status.Failed {
+		t.Fatal("a rejected stream should count as failed")
+	}
 }
 
 func TestCommandsArriveInOrder(t *testing.T) {

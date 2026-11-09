@@ -110,15 +110,15 @@ func TestEndToEnd(t *testing.T) {
 	h.press("-")
 	waitFor("volume", 5*time.Second, func(s player.Status) bool { return s.Volume == volume-volumeStep })
 
-	// The queue, downloading ahead, and rolling into the next track.
+	// The queue, finding the next track ahead, and rolling into it.
 	h.press("down", "a")
 	second, ok := m.playlist.Upcoming()
 	if !ok {
 		t.Fatal("nothing was queued")
 	}
 	entries, err := os.ReadDir(cacheDir)
-	if err != nil || len(entries) < 2 {
-		t.Fatalf("the next track should already be downloaded: %v %v", entries, err)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("streaming shouldn't write any audio to disk: %v %v", entries, err)
 	}
 
 	status = poll()
@@ -133,7 +133,7 @@ func TestEndToEnd(t *testing.T) {
 	started = time.Now()
 	h.press("n")
 	waitFor("going forward", 15*time.Second, func(s player.Status) bool { return m.playlist.Index == 1 && playing(s) })
-	t.Logf("a downloaded track started after %v", time.Since(started).Round(time.Millisecond))
+	t.Logf("a track found ahead started after %v", time.Since(started).Round(time.Millisecond))
 
 	// A YouTube Music link that also names a playlist adds just that track.
 	count := len(m.playlist.Tracks)

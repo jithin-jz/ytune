@@ -11,6 +11,8 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,6 +35,7 @@ type Status struct {
 	Paused   bool
 	Volume   int
 	Finished bool // A track played to its end or failed since the last Status.
+	Failed   bool // The track that Finished reports could not be played.
 }
 
 type message struct {
@@ -56,6 +59,7 @@ type Mpv struct {
 	pending map[int]chan message
 
 	finished atomic.Bool
+	failed   atomic.Bool
 }
 
 // Start launches mpv without a window and connects to it.
@@ -124,6 +128,7 @@ func (p *Mpv) readLoop() {
 		// A replaced or stopped file ends with reason "stop", which must not
 		// count as the track finishing on its own.
 		if m.Event == "end-file" && (m.Reason == "eof" || m.Reason == "error") {
+			p.failed.Store(m.Reason == "error")
 			p.finished.Store(true)
 		}
 		p.mu.Lock()
@@ -188,6 +193,30 @@ func (p *Mpv) Load(path string) {
 	p.send("set_property", "pause", false)
 }
 
+// LoadAt starts playing a file part-way through.
+func (p *Mpv) LoadAt(path string, seconds float64) {
+	p.finished.Store(false)
+	p.send("loadfile", path, "replace", -1, fmt.Sprintf("start=%.3f", seconds))
+	p.send("set_property", "pause", false)
+}
+
+// LoadStream starts playing a URL, sending headers with each request for it.
+func (p *Mpv) LoadStream(url string, headers map[string]string) {
+	userAgent := ""
+	fields := make([]string, 0, len(headers))
+	for name, value := range headers {
+		if strings.EqualFold(name, "User-Agent") {
+			userAgent = value
+			continue
+		}
+		fields = append(fields, name+": "+value)
+	}
+	slices.Sort(fields)
+	p.send("set_property", "user-agent", userAgent)
+	p.send("set_property", "http-header-fields", fields)
+	p.Load(url)
+}
+
 // Stop ends playback.
 func (p *Mpv) Stop() {
 	p.send("stop")
@@ -220,12 +249,14 @@ func (p *Mpv) Status() (Status, error) {
 		values[name] = reply.Data // Stays nil when nothing is loaded.
 	}
 	paused, _ := values["pause"].(bool)
+	finished := p.finished.Swap(false)
 	return Status{
 		Position: number(values["time-pos"], -1),
 		Duration: number(values["duration"], -1),
 		Paused:   paused,
 		Volume:   int(math.Round(number(values["volume"], 100))),
-		Finished: p.finished.Swap(false),
+		Finished: finished,
+		Failed:   finished && p.failed.Load(),
 	}, nil
 }
 

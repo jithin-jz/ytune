@@ -20,12 +20,17 @@ import (
 const (
 	tickInterval   = 500 * time.Millisecond
 	noticeDuration = 5 * time.Second
+	// A stream that ends further than this from the end of its song was cut off.
+	// mpv reports a dropped connection as an ordinary end of file.
+	cutOffMargin = 15.0
 )
 
 // Player is what the interface needs from the audio player. Its commands return
 // straight away and take effect in the order they're called.
 type Player interface {
 	Load(path string)
+	LoadAt(path string, seconds float64)
+	LoadStream(url string, headers map[string]string)
 	Stop()
 	TogglePause()
 	Seek(seconds float64)
@@ -38,6 +43,8 @@ type Player interface {
 type Source interface {
 	Search(query string) ([]youtube.Track, error)
 	Resolve(url string) ([]youtube.Track, error)
+	Liked() ([]youtube.Track, error)
+	Locate(track youtube.Track) (youtube.Audio, error)
 	Fetch(track youtube.Track) (string, error)
 }
 
@@ -59,7 +66,7 @@ type (
 	}
 	searchMsg struct {
 		seq    int
-		query  string
+		title  string
 		tracks []youtube.Track
 		err    error
 	}
@@ -69,7 +76,8 @@ type (
 	}
 	fetchedMsg struct {
 		token int
-		path  string
+		audio youtube.Audio
+		start float64 // Where to start playing, in seconds.
 		err   error
 	}
 	noticeExpiredMsg struct{ seq int }
@@ -99,8 +107,9 @@ type Model struct {
 	status    player.Status
 	active    bool // A track is playing or being fetched.
 	loading   bool
-	loadToken int // Lets a finished fetch notice it was overtaken by a newer one.
-	searchSeq int // The same for searches.
+	streaming bool // The current track is playing from a stream, not a file.
+	loadToken int  // Lets a finished fetch notice it was overtaken by a newer one.
+	searchSeq int  // The same for searches.
 
 	notice        string
 	noticeIsError bool
@@ -230,6 +239,8 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 	switch key {
 	case keySearch:
 		m.setFocus(focusSearch)
+	case keyLiked:
+		return m.loadLiked()
 	case keyQuit:
 		return tea.Quit
 	case keyPause:
@@ -329,7 +340,17 @@ func (m *Model) submit(text string) tea.Cmd {
 	m.resultsTitle = "Searching..."
 	return func() tea.Msg {
 		tracks, err := source.Search(text)
-		return searchMsg{seq, text, tracks, err}
+		return searchMsg{seq, "Results for " + text, tracks, err}
+	}
+}
+
+func (m *Model) loadLiked() tea.Cmd {
+	m.searchSeq++
+	seq, source := m.searchSeq, m.source
+	m.resultsTitle = "Loading liked songs..."
+	return func() tea.Msg {
+		tracks, err := source.Liked()
+		return searchMsg{seq, "Liked songs", tracks, err}
 	}
 }
 
@@ -342,7 +363,7 @@ func (m *Model) handleSearch(msg searchMsg) tea.Cmd {
 		return m.setNotice(msg.err.Error(), true)
 	}
 	m.tracks = msg.tracks
-	m.resultsTitle = "Results for " + msg.query
+	m.resultsTitle = msg.title
 	rows := make([]string, len(msg.tracks))
 	for i, track := range msg.tracks {
 		rows[i] = trackRow(track)
@@ -403,16 +424,32 @@ func (m *Model) advance() tea.Cmd {
 
 func (m *Model) startCurrent() tea.Cmd {
 	m.loadToken++
-	m.active, m.loading = true, true
+	m.active, m.loading, m.streaming = true, true, false
 	m.player.Stop()
 	m.refreshQueue()
 
 	track, _ := m.playlist.Current()
 	token, source := m.loadToken, m.source
 	return func() tea.Msg {
-		path, err := source.Fetch(track)
-		return fetchedMsg{token, path, err}
+		audio, err := source.Locate(track)
+		return fetchedMsg{token: token, audio: audio, err: err}
 	}
+}
+
+// downloadInstead replaces a stream that broke with a download of the same song,
+// carrying on from position.
+func (m *Model) downloadInstead(position float64) tea.Cmd {
+	m.loadToken++
+	m.loading, m.streaming = true, false
+	m.player.Stop()
+
+	track, _ := m.playlist.Current()
+	token, source := m.loadToken, m.source
+	download := func() tea.Msg {
+		path, err := source.Fetch(track)
+		return fetchedMsg{token: token, audio: youtube.Audio{Location: path}, start: max(position, 0), err: err}
+	}
+	return tea.Batch(m.setNotice("The stream stopped, so this song is downloading instead.", false), download)
 }
 
 func (m *Model) handleFetched(msg fetchedMsg) tea.Cmd {
@@ -422,13 +459,23 @@ func (m *Model) handleFetched(msg fetchedMsg) tea.Cmd {
 	if msg.err != nil {
 		return tea.Batch(m.setNotice(msg.err.Error(), true), m.advance())
 	}
-	m.loading = false
-	m.player.Load(msg.path)
+	m.loading, m.streaming = false, msg.audio.Stream
+	// The last position read belongs to the previous song.
+	m.status.Position, m.status.Duration = -1, -1
+	switch {
+	case msg.audio.Stream:
+		m.player.LoadStream(msg.audio.Location, msg.audio.Headers)
+	case msg.start > 0:
+		m.player.LoadAt(msg.audio.Location, msg.start)
+	default:
+		m.player.Load(msg.audio.Location)
+	}
 	return m.prefetchCmd()
 }
 
-// prefetchCmd downloads the next track while the current one plays. Failures
-// are ignored here and reported if the track is actually played.
+// prefetchCmd finds the next track's audio while the current one plays, so that
+// it starts straight away. Failures are ignored here and reported if the track
+// is actually played.
 func (m *Model) prefetchCmd() tea.Cmd {
 	track, ok := m.playlist.Upcoming()
 	if !ok {
@@ -436,7 +483,7 @@ func (m *Model) prefetchCmd() tea.Cmd {
 	}
 	source := m.source
 	return func() tea.Msg {
-		source.Fetch(track)
+		source.Locate(track)
 		return nil
 	}
 }
@@ -457,13 +504,25 @@ func (m *Model) handleStatus(msg statusMsg) tea.Cmd {
 	if msg.err != nil {
 		return nil
 	}
+	last := m.status
 	m.status = msg.status
 	// If the token changed, the user already moved on while this was in flight,
 	// and advancing again would skip a track.
 	if msg.status.Finished && msg.token == m.loadToken {
+		if m.streaming && (msg.status.Failed || m.cutOff(last)) {
+			return m.downloadInstead(last.Position)
+		}
 		return m.advance()
 	}
 	return nil
+}
+
+// cutOff reports whether a stream that just ended stopped well short of the end
+// of its song. last is the final status read while it was still playing.
+func (m *Model) cutOff(last player.Status) bool {
+	track, _ := m.playlist.Current()
+	length := max(last.Duration, float64(track.Duration))
+	return last.Position >= 0 && length > 0 && last.Position < length-cutOffMargin
 }
 
 func (m *Model) updateCmd() tea.Cmd {

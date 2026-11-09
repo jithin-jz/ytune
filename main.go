@@ -13,6 +13,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/jithin-jz/ytune/internal/account"
 	"github.com/jithin-jz/ytune/internal/player"
 	"github.com/jithin-jz/ytune/internal/proc"
 	"github.com/jithin-jz/ytune/internal/setup"
@@ -36,6 +37,8 @@ func run() int {
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "A full-screen terminal music player for YouTube.")
 		fmt.Fprintln(os.Stderr, "\nUsage:\n  ytune [search words or a YouTube link]")
+		fmt.Fprintln(os.Stderr, "  ytune login     sign in to your YouTube account")
+		fmt.Fprintln(os.Stderr, "  ytune logout    remove the sign-in from this PC")
 		fmt.Fprintln(os.Stderr, "\nOptions:")
 		flag.PrintDefaults()
 	}
@@ -46,12 +49,68 @@ func run() int {
 		return 0
 	}
 
-	if err := play(strings.Join(flag.Args(), " ")); err != nil {
+	var err error
+	switch words := strings.Join(flag.Args(), " "); words {
+	case "login":
+		err = login()
+	case "logout":
+		err = logout()
+	default:
+		err = play(words)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "ytune:", err)
 		proc.WaitIfOwnConsole()
 		return 1
 	}
 	return 0
+}
+
+func openAccount() (*account.Account, error) {
+	home, err := setup.Home()
+	if err != nil {
+		return nil, err
+	}
+	return account.New(home), nil
+}
+
+func login() error {
+	ctx := context.Background()
+	setup.UserAgent = "ytune/" + version
+	tools, err := setup.Ensure(ctx, os.Stdin, os.Stdout)
+	if err != nil {
+		return err
+	}
+	acct, err := openAccount()
+	if err != nil {
+		return err
+	}
+
+	fmt.Println("Opening a browser window. Sign in to YouTube Music there, then close the window.")
+	if err := acct.SignIn(ctx); err != nil {
+		return err
+	}
+
+	fmt.Println("Checking the sign-in...")
+	source := youtube.New(ctx, tools.YtDlp, tools.JSRuntime, "")
+	source.UseAccount(acct.Cookies())
+	if err := source.CheckAccount(); err != nil {
+		return fmt.Errorf("YouTube didn't accept the sign-in (%w). If you signed in and have no liked songs yet, like one and run ytune login again", err)
+	}
+	fmt.Println("Signed in. Open ytune and press l for your liked songs.")
+	return nil
+}
+
+func logout() error {
+	acct, err := openAccount()
+	if err != nil {
+		return err
+	}
+	if err := acct.SignOut(); err != nil {
+		return err
+	}
+	fmt.Println("Signed out on this PC.")
+	return nil
 }
 
 func play(startup string) error {
@@ -79,7 +138,12 @@ func play(startup string) error {
 	}
 	defer mpv.Close()
 
+	acct, err := openAccount()
+	if err != nil {
+		return err
+	}
 	source := youtube.New(ctx, tools.YtDlp, tools.JSRuntime, cacheDir)
+	source.UseAccount(acct.Cookies())
 	update := func() (string, error) { return tools.Update(ctx) }
 
 	model := ui.New(mpv, source, startup, update)

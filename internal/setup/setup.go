@@ -105,7 +105,7 @@ func Ensure(ctx context.Context, in io.Reader, out io.Writer) (*Tools, error) {
 	if runtime.GOOS != "windows" {
 		return fromPath()
 	}
-	home, err := homeDir()
+	home, err := Home()
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +123,8 @@ func Ensure(ctx context.Context, in io.Reader, out io.Writer) (*Tools, error) {
 	}, nil
 }
 
-func homeDir() (string, error) {
+// Home returns the folder ytune keeps its own files in.
+func Home() (string, error) {
 	if home := os.Getenv("YTUNE_HOME"); home != "" {
 		return home, nil
 	}
