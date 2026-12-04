@@ -99,7 +99,7 @@ func TestIdleStatusIsUnknown(t *testing.T) {
 
 func TestPlayPauseSeekAndVolume(t *testing.T) {
 	p := startMpv(t)
-	p.Load(writeSilence(t, 30))
+	p.Play(writeSilence(t, 30), nil, 0)
 	status := waitFor(t, p, "playback", playing)
 	if status.Duration < 29 || status.Duration > 31 {
 		t.Fatalf("got duration %v", status.Duration)
@@ -124,20 +124,22 @@ func TestPlayPauseSeekAndVolume(t *testing.T) {
 
 	p.ChangeVolume(-5)
 	waitFor(t, p, "volume", func(s Status) bool { return s.Volume == 95 })
+	p.SetVolume(40)
+	waitFor(t, p, "set volume", func(s Status) bool { return s.Volume == 40 })
 }
 
-func TestLoadingResumesAPausedPlayer(t *testing.T) {
+func TestPlayingResumesAPausedPlayer(t *testing.T) {
 	p := startMpv(t)
 	path := writeSilence(t, 30)
 	p.TogglePause()
 	waitFor(t, p, "pause", func(s Status) bool { return s.Paused })
-	p.Load(path)
+	p.Play(path, nil, 0)
 	waitFor(t, p, "playback", func(s Status) bool { return s.Position > 0 && !s.Paused })
 }
 
 func TestATrackEndingIsReportedExactlyOnce(t *testing.T) {
 	p := startMpv(t)
-	p.Load(writeSilence(t, 1))
+	p.Play(writeSilence(t, 1), nil, 0)
 	waitFor(t, p, "end of track", func(s Status) bool { return s.Finished })
 	time.Sleep(100 * time.Millisecond)
 	if status, _ := p.Status(); status.Finished {
@@ -149,9 +151,9 @@ func TestStoppingOrReplacingATrackDoesNotCountAsFinishing(t *testing.T) {
 	p := startMpv(t)
 	path := writeSilence(t, 30)
 
-	p.Load(path)
+	p.Play(path, nil, 0)
 	waitFor(t, p, "playback", playing)
-	p.Load(path)
+	p.Play(path, nil, 0)
 	waitFor(t, p, "playback", playing)
 	p.Stop()
 	time.Sleep(300 * time.Millisecond)
@@ -162,26 +164,26 @@ func TestStoppingOrReplacingATrackDoesNotCountAsFinishing(t *testing.T) {
 
 func TestAFileThatCannotPlayIsReportedSoTheQueueMovesOn(t *testing.T) {
 	p := startMpv(t)
-	p.Load(filepath.Join(t.TempDir(), "missing.webm"))
+	p.Play(filepath.Join(t.TempDir(), "missing.webm"), nil, 0)
 	waitFor(t, p, "failure", func(s Status) bool { return s.Finished })
 }
 
 func TestOnlyATrackThatCouldNotPlayCountsAsFailed(t *testing.T) {
 	p := startMpv(t)
-	p.Load(writeSilence(t, 1))
+	p.Play(writeSilence(t, 1), nil, 0)
 	if status := waitFor(t, p, "end of track", func(s Status) bool { return s.Finished }); status.Failed {
 		t.Fatal("a track that played to its end should not count as failed")
 	}
-	p.Load(filepath.Join(t.TempDir(), "missing.webm"))
+	p.Play(filepath.Join(t.TempDir(), "missing.webm"), nil, 0)
 	if status := waitFor(t, p, "failure", func(s Status) bool { return s.Finished }); !status.Failed {
 		t.Fatal("a track that could not play should count as failed")
 	}
 }
 
-func TestLoadAtStartsPartWayThrough(t *testing.T) {
+func TestPlayCanStartPartWayThrough(t *testing.T) {
 	p := startMpv(t)
 	status := func() Status {
-		p.LoadAt(writeSilence(t, 30), 20)
+		p.Play(writeSilence(t, 30), nil, 20)
 		return waitFor(t, p, "playback", playing)
 	}()
 	if status.Position < 19 {
@@ -189,7 +191,7 @@ func TestLoadAtStartsPartWayThrough(t *testing.T) {
 	}
 }
 
-func TestLoadStreamPlaysAURLAndSendsItsHeaders(t *testing.T) {
+func TestPlayStreamsAURLAndSendsItsHeaders(t *testing.T) {
 	data, err := os.ReadFile(writeSilence(t, 30))
 	if err != nil {
 		t.Fatal(err)
@@ -206,11 +208,11 @@ func TestLoadStreamPlaysAURLAndSendsItsHeaders(t *testing.T) {
 	defer server.Close()
 
 	p := startMpv(t)
-	p.LoadStream(server.URL+"/a.wav", map[string]string{
+	p.Play(server.URL+"/a.wav", map[string]string{
 		"User-Agent":      "Agent, with a comma",
 		"Accept-Language": "en-us,en;q=0.5",
 		"Sec-Fetch-Mode":  "navigate",
-	})
+	}, 0)
 	waitFor(t, p, "playback", playing)
 	got := <-requests
 	want := seen{"Agent, with a comma", "en-us,en;q=0.5", "navigate"}
@@ -226,7 +228,7 @@ func TestARejectedStreamCountsAsFailed(t *testing.T) {
 	defer server.Close()
 
 	p := startMpv(t)
-	p.LoadStream(server.URL+"/a.wav", nil)
+	p.Play(server.URL+"/a.wav", nil, 0)
 	if status := waitFor(t, p, "failure", func(s Status) bool { return s.Finished }); !status.Failed {
 		t.Fatal("a rejected stream should count as failed")
 	}
@@ -237,7 +239,7 @@ func TestCommandsArriveInOrder(t *testing.T) {
 	path := writeSilence(t, 30)
 	for range 50 {
 		p.Stop()
-		p.Load(path)
+		p.Play(path, nil, 0)
 	}
 	waitFor(t, p, "playback", playing)
 }

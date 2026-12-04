@@ -69,6 +69,7 @@ func Start(path string, extraArgs ...string) (*Mpv, error) {
 		"--idle=yes",
 		"--no-video",
 		"--no-terminal",
+		"--ytdl=no", // Stream URLs are already resolved, and a retry here only hides errors.
 		"--input-ipc-server=" + address,
 	}, extraArgs...)
 
@@ -186,22 +187,9 @@ func (p *Mpv) request(args ...any) (message, error) {
 	}
 }
 
-// Load starts playing a file, replacing whatever is playing.
-func (p *Mpv) Load(path string) {
-	p.finished.Store(false)
-	p.send("loadfile", path, "replace")
-	p.send("set_property", "pause", false)
-}
-
-// LoadAt starts playing a file part-way through.
-func (p *Mpv) LoadAt(path string, seconds float64) {
-	p.finished.Store(false)
-	p.send("loadfile", path, "replace", -1, fmt.Sprintf("start=%.3f", seconds))
-	p.send("set_property", "pause", false)
-}
-
-// LoadStream starts playing a URL, sending headers with each request for it.
-func (p *Mpv) LoadStream(url string, headers map[string]string) {
+// Play starts streaming a URL from start seconds in, replacing whatever is
+// playing. headers are sent with each request for it.
+func (p *Mpv) Play(url string, headers map[string]string, start float64) {
 	userAgent := ""
 	fields := make([]string, 0, len(headers))
 	for name, value := range headers {
@@ -214,7 +202,14 @@ func (p *Mpv) LoadStream(url string, headers map[string]string) {
 	slices.Sort(fields)
 	p.send("set_property", "user-agent", userAgent)
 	p.send("set_property", "http-header-fields", fields)
-	p.Load(url)
+
+	p.finished.Store(false)
+	if start > 0 {
+		p.send("loadfile", url, "replace", -1, fmt.Sprintf("start=%.3f", start))
+	} else {
+		p.send("loadfile", url, "replace")
+	}
+	p.send("set_property", "pause", false)
 }
 
 // Stop ends playback.
@@ -231,6 +226,11 @@ func (p *Mpv) TogglePause() {
 // Seek jumps by seconds, forwards or backwards.
 func (p *Mpv) Seek(seconds float64) {
 	p.send("seek", seconds, "relative")
+}
+
+// SetVolume sets the volume.
+func (p *Mpv) SetVolume(volume int) {
+	p.send("set_property", "volume", volume)
 }
 
 // ChangeVolume raises or lowers the volume.
