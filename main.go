@@ -1,4 +1,4 @@
-// ytune is a full-screen terminal music player for YouTube.
+// ytune is a full-screen terminal player for YouTube Music.
 package main
 
 import (
@@ -7,26 +7,23 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/jithin-jz/ytune/internal/account"
+	"github.com/jithin-jz/ytune/internal/lyrics"
 	"github.com/jithin-jz/ytune/internal/player"
 	"github.com/jithin-jz/ytune/internal/proc"
+	"github.com/jithin-jz/ytune/internal/settings"
 	"github.com/jithin-jz/ytune/internal/setup"
 	"github.com/jithin-jz/ytune/internal/ui"
 	"github.com/jithin-jz/ytune/internal/youtube"
 )
 
 const (
-	version     = "0.2.0"
-	cachePrefix = "ytune-"
-	// A session's audio is normally deleted on quit. Anything older than this
-	// was left behind by a crash or a forced shutdown.
-	staleCacheAge = 24 * time.Hour
+	version   = "1.0.0"
+	userAgent = "ytune/" + version + " (https://github.com/jithin-jz/ytune)"
 )
 
 func main() {
@@ -35,9 +32,9 @@ func main() {
 
 func run() int {
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "A full-screen terminal music player for YouTube.")
-		fmt.Fprintln(os.Stderr, "\nUsage:\n  ytune [search words or a YouTube link]")
-		fmt.Fprintln(os.Stderr, "  ytune login     sign in to your YouTube account")
+		fmt.Fprintln(os.Stderr, "A full-screen terminal player for YouTube Music.")
+		fmt.Fprintln(os.Stderr, "\nUsage:\n  ytune [song to search for, or a link]")
+		fmt.Fprintln(os.Stderr, "  ytune login     sign in to YouTube Music")
 		fmt.Fprintln(os.Stderr, "  ytune logout    remove the sign-in from this PC")
 		fmt.Fprintln(os.Stderr, "\nOptions:")
 		flag.PrintDefaults()
@@ -66,47 +63,92 @@ func run() int {
 	return 0
 }
 
-func openAccount() (*account.Account, error) {
+// services is everything that talks to YouTube Music, joined up so that signing
+// in reaches all of it.
+type services struct {
+	ctx     context.Context
+	account *account.Account
+	api     *youtube.API
+	streams *youtube.Streams
+}
+
+func newServices(ctx context.Context, tools *setup.Tools, home string) *services {
+	s := &services{
+		ctx:     ctx,
+		account: account.New(home, tools.YtDlp),
+		api:     youtube.NewAPI(ctx),
+		streams: youtube.NewStreams(ctx, tools.YtDlp, tools.JSRuntime),
+	}
+	if session := s.account.Session(); session != nil {
+		s.use(session)
+	}
+	return s
+}
+
+func (s *services) use(session *account.Session) {
+	s.api.UseSession(session.Cookie)
+	s.streams.UseAccount(session.Source)
+}
+
+// BrowserName implements ui.Auth.
+func (s *services) BrowserName() string {
+	browser, err := s.account.Browser()
+	if err != nil {
+		return "your browser"
+	}
+	return browser.Name
+}
+
+// SignIn implements ui.Auth.
+func (s *services) SignIn() error {
+	session, err := s.account.SignIn(s.ctx)
+	if err != nil {
+		return err
+	}
+	s.use(session)
+	return nil
+}
+
+func prepare(ctx context.Context) (*setup.Tools, string, error) {
+	setup.UserAgent = "ytune/" + version
+	tools, err := setup.Ensure(ctx, os.Stdin, os.Stdout)
+	if err != nil {
+		return nil, "", err
+	}
 	home, err := setup.Home()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return account.New(home), nil
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		return nil, "", fmt.Errorf("could not create %s: %w", home, err)
+	}
+	return tools, home, nil
 }
 
 func login() error {
 	ctx := context.Background()
-	setup.UserAgent = "ytune/" + version
-	tools, err := setup.Ensure(ctx, os.Stdin, os.Stdout)
+	tools, home, err := prepare(ctx)
 	if err != nil {
 		return err
 	}
-	acct, err := openAccount()
-	if err != nil {
+	s := newServices(ctx, tools, home)
+	fmt.Printf("Opening %s. Sign in to YouTube Music there, then close the window.\n", s.BrowserName())
+	if err := s.SignIn(); err != nil {
 		return err
 	}
-
-	fmt.Println("Opening a browser window. Sign in to YouTube Music there, then close the window.")
-	if err := acct.SignIn(ctx); err != nil {
-		return err
+	if _, err := s.api.Library(); err != nil {
+		return fmt.Errorf("YouTube Music didn't accept the sign-in: %w", err)
 	}
-
-	fmt.Println("Checking the sign-in...")
-	source := youtube.New(ctx, tools.YtDlp, tools.JSRuntime, "")
-	source.UseAccount(acct.Cookies())
-	if err := source.CheckAccount(); err != nil {
-		return fmt.Errorf("YouTube didn't accept the sign-in (%w). If you signed in and have no liked songs yet, like one and run ytune login again", err)
-	}
-	fmt.Println("Signed in. Open ytune and press l for your liked songs.")
+	fmt.Println("Signed in. Run ytune to start listening.")
 	return nil
 }
 
 func logout() error {
-	acct, err := openAccount()
+	home, err := setup.Home()
 	if err != nil {
 		return err
 	}
-	if err := acct.SignOut(); err != nil {
+	if err := account.New(home, nil).SignOut(); err != nil {
 		return err
 	}
 	fmt.Println("Signed out on this PC.")
@@ -115,63 +157,43 @@ func logout() error {
 
 func play(startup string) error {
 	proc.KillChildrenOnExit()
-	removeStaleCaches()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	setup.UserAgent = "ytune/" + version
-	tools, err := setup.Ensure(ctx, os.Stdin, os.Stdout)
+	tools, home, err := prepare(ctx)
 	if err != nil {
 		return err
 	}
-
-	cacheDir, err := os.MkdirTemp("", cachePrefix)
-	if err != nil {
-		return fmt.Errorf("could not create a folder for audio: %w", err)
-	}
-	defer removeCache(cacheDir)
-
 	mpv, err := player.Start(tools.Mpv)
 	if err != nil {
 		return err
 	}
 	defer mpv.Close()
 
-	acct, err := openAccount()
-	if err != nil {
-		return err
-	}
-	source := youtube.New(ctx, tools.YtDlp, tools.JSRuntime, cacheDir)
-	source.UseAccount(acct.Cookies())
-	update := func() (string, error) { return tools.Update(ctx) }
+	s := newServices(ctx, tools, home)
+	source := struct {
+		*youtube.API
+		*youtube.Streams
+		*lyrics.Client
+	}{s.api, s.streams, lyrics.New(ctx, userAgent, s.api.Lyrics)}
 
-	model := ui.New(mpv, source, startup, update)
+	model := ui.New(ui.Options{
+		Player:   mpv,
+		Source:   source,
+		Auth:     s,
+		SignedIn: s.account.Session() != nil,
+		Startup:  startup,
+		Update:   func() (string, error) { return tools.Update(ctx) },
+		Settings: settings.Load(home),
+	})
 	_, err = tea.NewProgram(model, tea.WithFilter(ui.Filter)).Run()
-	cancel() // Stops any download still running, so the cache can be deleted.
+	cancel()
+	settings.Save(home, model.Settings())
 
 	// Closing the window or pressing Ctrl+C is an ordinary way to leave.
 	if err != nil && !errors.Is(err, tea.ErrInterrupted) && !errors.Is(err, tea.ErrProgramKilled) {
 		return err
 	}
 	return model.Err()
-}
-
-func removeCache(dir string) {
-	// A download that was just stopped can hold its file open for a moment.
-	for range 20 {
-		if os.RemoveAll(dir) == nil {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-}
-
-func removeStaleCaches() {
-	dirs, _ := filepath.Glob(filepath.Join(os.TempDir(), cachePrefix+"*"))
-	for _, dir := range dirs {
-		if info, err := os.Stat(dir); err == nil && time.Since(info.ModTime()) > staleCacheAge {
-			os.RemoveAll(dir)
-		}
-	}
 }
