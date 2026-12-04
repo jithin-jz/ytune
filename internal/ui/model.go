@@ -12,61 +12,105 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/jithin-jz/ytune/internal/lyrics"
 	"github.com/jithin-jz/ytune/internal/player"
 	"github.com/jithin-jz/ytune/internal/playlist"
+	"github.com/jithin-jz/ytune/internal/settings"
 	"github.com/jithin-jz/ytune/internal/youtube"
 )
 
 const (
-	tickInterval   = 500 * time.Millisecond
-	noticeDuration = 5 * time.Second
+	tickInterval       = 500 * time.Millisecond
+	lyricsTickInterval = 200 * time.Millisecond // Timed lyrics need a finer step.
+	noticeDuration     = 4 * time.Second
+	// How long the cursor must rest on a song before it's worth looking up.
+	dwellDelay = 400 * time.Millisecond
 	// A stream that ends further than this from the end of its song was cut off.
 	// mpv reports a dropped connection as an ordinary end of file.
 	cutOffMargin = 15.0
+	// How many times a broken stream is looked up afresh before moving on.
+	maxStreamRetries = 2
+	// Songs failing one after another means the problem isn't the songs.
+	maxFailuresInARow = 3
 )
 
 // Player is what the interface needs from the audio player. Its commands return
 // straight away and take effect in the order they're called.
 type Player interface {
-	Load(path string)
-	LoadAt(path string, seconds float64)
-	LoadStream(url string, headers map[string]string)
+	Play(url string, headers map[string]string, start float64)
 	Stop()
 	TogglePause()
 	Seek(seconds float64)
+	SetVolume(volume int)
 	ChangeVolume(delta int)
 	Status() (player.Status, error)
 }
 
-// Source is what the interface needs to find and fetch music. Its methods block,
-// so they're only ever called from commands.
+// Source is what the interface needs to find music. Its methods block, so
+// they're only ever called from commands.
 type Source interface {
 	Search(query string) ([]youtube.Track, error)
-	Resolve(url string) ([]youtube.Track, error)
-	Liked() ([]youtube.Track, error)
+	Library() ([]youtube.Collection, error)
+	Tracks(id, token string) (youtube.Page, error)
+	Watch(track youtube.Track) (youtube.Watch, error)
+	SetLiked(track youtube.Track, liked bool) error
+	Resolve(link string) ([]youtube.Track, error)
 	Locate(track youtube.Track) (youtube.Audio, error)
-	Fetch(track youtube.Track) (string, error)
+	Prefetch(track youtube.Track)
+	Forget(track youtube.Track)
+	Find(track youtube.Track, lyricsID string) (lyrics.Lyrics, error)
 }
 
-type focus int
+// Auth signs the user in.
+type Auth interface {
+	BrowserName() string
+	SignIn() error // Blocks until the user has finished.
+}
+
+// Options is what the interface starts from.
+type Options struct {
+	Player   Player
+	Source   Source
+	Auth     Auth
+	SignedIn bool
+	Startup  string // An optional search or link to open straight away.
+	// Update is an optional background check for a newer yt-dlp, which returns
+	// the new version if it installed one.
+	Update   func() (string, error)
+	Settings settings.Settings
+}
+
+type view int
 
 const (
-	focusSearch focus = iota
-	focusResults
-	focusQueue
-	focusCount
+	viewLibrary view = iota
+	viewSearch
+	viewQueue
+	viewLyrics
+	viewCount
 )
 
+var viewNames = [viewCount]string{"Library", "Search", "Queue", "Lyrics"}
+
 type (
-	tickMsg   struct{}
-	statusMsg struct {
+	tickMsg     struct{}
+	statusMsg   struct {
 		status player.Status
 		err    error
 		token  int
 	}
+	libraryMsg struct {
+		collections []youtube.Collection
+		err         error
+	}
+	pageMsg struct {
+		collection *collection
+		page       youtube.Page
+		err        error
+	}
 	searchMsg struct {
 		seq    int
-		title  string
+		query  string
 		tracks []youtube.Track
 		err    error
 	}
@@ -74,42 +118,117 @@ type (
 		tracks []youtube.Track
 		err    error
 	}
-	fetchedMsg struct {
+	locatedMsg struct {
 		token int
 		audio youtube.Audio
 		start float64 // Where to start playing, in seconds.
 		err   error
 	}
+	watchMsg struct {
+		trackID string
+		watch   youtube.Watch
+		err     error
+	}
+	lyricsMsg struct {
+		trackID string
+		lyrics  lyrics.Lyrics
+		err     error
+	}
+	likedMsg struct {
+		trackID string
+		liked   bool
+		err     error
+	}
+	signedInMsg      struct{ err error }
+	dwellMsg         struct{ seq int }
 	noticeExpiredMsg struct{ seq int }
 	updatedMsg       struct{ version string }
 )
+
+// collection is a playlist that has been opened, kept so that it can be
+// reopened without waiting.
+type collection struct {
+	id, title string
+	tracks    []youtube.Track
+	seen      map[string]bool // YouTube Music lists some songs twice.
+	list      list
+	loading   bool
+	stale     bool
+}
+
+type watchState struct {
+	done     bool
+	lyricsID string
+	liked    bool
+}
+
+type lyricsStatus int
+
+const (
+	lyricsWaiting lyricsStatus = iota // For the song's details to arrive.
+	lyricsLoading
+	lyricsReady
+	lyricsMissing
+	lyricsFailed
+)
+
+type lyricsState struct {
+	trackID string
+	status  lyricsStatus
+	data    lyrics.Lyrics
+	offset  int // How far untimed lyrics have been scrolled.
+}
 
 // Model is the whole state of the interface.
 type Model struct {
 	player  Player
 	source  Source
+	auth    Auth
 	update  func() (string, error)
 	startup string
 	// after delivers msg once d has passed. Tests replace it to avoid waiting.
 	after func(d time.Duration, msg tea.Msg) tea.Cmd
 
-	playlist *playlist.Playlist
-	tracks   []youtube.Track // The current search results.
+	signedIn    bool
+	signingIn   bool
+	signInError string
+	browserName string
 
-	input        textinput.Model
-	results      list
-	queue        list
-	resultsTitle string
-	focus        focus
-	width        int
-	height       int
+	view     view
+	lastView view // Where closing the lyrics goes back to.
+	helpOpen bool
+	typing   bool
+	width    int
+	height   int
+	ticks    int
+
+	input textinput.Model
+
+	library       []youtube.Collection
+	libraryList   list
+	libraryLoaded bool
+	collections   map[string]*collection
+	openID        string // The collection on screen, if any.
+
+	results     []youtube.Track
+	resultsList list
+	searching   bool
+	lastQuery   string
+	searchSeq   int
+	dwellSeq    int
+
+	playlist    *playlist.Playlist
+	queueList   list
+	queueSource string // The collection the queue was started from.
 
 	status    player.Status
-	active    bool // A track is playing or being fetched.
+	active    bool // A track is playing or being looked up.
 	loading   bool
-	streaming bool // The current track is playing from a stream, not a file.
-	loadToken int  // Lets a finished fetch notice it was overtaken by a newer one.
-	searchSeq int  // The same for searches.
+	loadToken int // Lets a finished lookup notice it was overtaken by a newer one.
+	retries   int // How often the current track's stream has been replaced.
+	failures  int // How many tracks in a row have failed.
+	watch     watchState
+	lyrics    lyricsState
 
 	notice        string
 	noticeIsError bool
@@ -118,41 +237,59 @@ type Model struct {
 	fatal error
 }
 
-// New returns the interface. startup is an optional search or link to open
-// straight away. update is an optional background check for a newer yt-dlp,
-// which returns the new version if it installed one.
-func New(p Player, source Source, startup string, update func() (string, error)) *Model {
+// New returns the interface.
+func New(o Options) *Model {
 	input := textinput.New()
-	input.Placeholder = "Search YouTube, or paste a link"
+	input.Placeholder = "Search for a song, or paste a link"
+	input.Prompt = "/ "
 	input.SetVirtualCursor(false)
 	styles := textinput.DefaultDarkStyles()
 	styles.Focused.Text = lipgloss.NewStyle()
 	styles.Blurred.Text = lipgloss.NewStyle()
 	styles.Focused.Placeholder = styleMuted
 	styles.Blurred.Placeholder = styleMuted
-	styles.Focused.Prompt = styleKey
+	styles.Focused.Prompt = styleAccent
 	styles.Blurred.Prompt = styleMuted
 	input.SetStyles(styles)
-	input.Focus()
 
+	queue := playlist.New()
+	queue.Shuffled = o.Settings.Shuffle
+	queue.Repeat = playlist.Repeat(o.Settings.Repeat)
+
+	browserName := "your browser"
+	if o.Auth != nil {
+		browserName = o.Auth.BrowserName()
+	}
 	return &Model{
-		player:  p,
-		source:  source,
-		update:  update,
-		startup: startup,
+		player:      o.Player,
+		source:      o.Source,
+		auth:        o.Auth,
+		update:      o.Update,
+		startup:     o.Startup,
+		signedIn:    o.SignedIn,
+		browserName: browserName,
 		after: func(d time.Duration, msg tea.Msg) tea.Cmd {
 			return tea.Tick(d, func(time.Time) tea.Msg { return msg })
 		},
-		playlist:     playlist.New(),
-		input:        input,
-		resultsTitle: "Results",
-		status:       player.Status{Position: -1, Duration: -1, Volume: 100},
+		input:       input,
+		collections: map[string]*collection{},
+		playlist:    queue,
+		status:      player.Status{Position: -1, Duration: -1, Volume: o.Settings.Volume},
 	}
 }
 
 // Err returns the error that ended the program, if one did.
 func (m *Model) Err() error {
 	return m.fatal
+}
+
+// Settings returns the preferences to remember for next time.
+func (m *Model) Settings() settings.Settings {
+	return settings.Settings{
+		Volume:  m.status.Volume,
+		Shuffle: m.playlist.Shuffled,
+		Repeat:  int(m.playlist.Repeat),
+	}
 }
 
 // Filter is a tea.WithFilter function that keeps Bubble Tea measuring text one
@@ -168,13 +305,26 @@ func Filter(_ tea.Model, msg tea.Msg) tea.Msg {
 
 // Init implements tea.Model.
 func (m *Model) Init() tea.Cmd {
+	m.player.SetVolume(m.status.Volume)
 	cmds := []tea.Cmd{m.after(tickInterval, tickMsg{})}
 	if m.update != nil {
 		cmds = append(cmds, m.updateCmd())
 	}
+	if m.signedIn {
+		cmds = append(cmds, m.begin())
+	}
+	return tea.Batch(cmds...)
+}
+
+// begin starts things off once there's a signed-in account.
+func (m *Model) begin() tea.Cmd {
+	cmds := []tea.Cmd{m.loadLibraryCmd()}
 	if m.startup != "" {
-		m.input.SetValue(m.startup)
-		cmds = append(cmds, m.submit(m.startup))
+		startup := m.startup
+		m.startup = ""
+		m.view = viewSearch
+		m.input.SetValue(startup)
+		cmds = append(cmds, m.submit(startup))
 	}
 	return tea.Batch(cmds...)
 }
@@ -183,23 +333,35 @@ func (m *Model) Init() tea.Cmd {
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		m.width, m.height = msg.Width, msg.Height
-		m.input.SetWidth(max(m.contentWidth()-lipgloss.Width(m.input.Prompt)-1, 1))
-		m.results.clamp(m.resultsHeight())
-		m.queue.clamp(m.queueHeight())
+		m.resize(msg.Width, msg.Height)
 		return m, nil
 	case tea.KeyPressMsg:
 		return m, m.handleKey(msg)
 	case tickMsg:
-		return m, tea.Batch(m.statusCmd(), m.after(tickInterval, tickMsg{}))
+		m.ticks++
+		return m, tea.Batch(m.statusCmd(), m.after(m.tickEvery(), tickMsg{}))
 	case statusMsg:
 		return m, m.handleStatus(msg)
+	case libraryMsg:
+		return m, m.handleLibrary(msg)
+	case pageMsg:
+		return m, m.handlePage(msg)
 	case searchMsg:
 		return m, m.handleSearch(msg)
 	case linkMsg:
 		return m, m.handleLink(msg)
-	case fetchedMsg:
-		return m, m.handleFetched(msg)
+	case locatedMsg:
+		return m, m.handleLocated(msg)
+	case watchMsg:
+		return m, m.handleWatch(msg)
+	case lyricsMsg:
+		return m, m.handleLyrics(msg)
+	case likedMsg:
+		return m, m.handleLiked(msg)
+	case signedInMsg:
+		return m, m.handleSignedIn(msg)
+	case dwellMsg:
+		return m, m.handleDwell(msg)
 	case noticeExpiredMsg:
 		if msg.seq == m.noticeSeq {
 			m.notice = ""
@@ -209,7 +371,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.setNotice("Updated yt-dlp to "+msg.version, false)
 	}
 	// Anything else, such as pasted text, belongs to the search box.
-	if m.focus == focusSearch {
+	if m.typing {
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
 		return m, cmd
@@ -217,32 +379,71 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) resize(width, height int) {
+	m.width, m.height = width, height
+	m.input.SetWidth(max(m.contentWidth()-lipgloss.Width(m.input.Prompt)-1, 1))
+	listHeight := m.listHeight()
+	m.libraryList.clamp(listHeight)
+	m.resultsList.clamp(listHeight)
+	m.queueList.clamp(listHeight)
+	for _, open := range m.collections {
+		open.list.clamp(listHeight)
+	}
+}
+
+func (m *Model) tickEvery() time.Duration {
+	if m.view == viewLyrics && m.lyrics.data.Synced {
+		return lyricsTickInterval
+	}
+	return tickInterval
+}
+
+// Keys.
+
 func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 	key := msg.String()
-	switch key {
-	case "ctrl+c":
+	if key == "ctrl+c" {
 		return tea.Quit
-	case "tab":
-		m.setFocus((m.focus + 1) % focusCount)
-		return nil
-	case "shift+tab":
-		m.setFocus((m.focus + focusCount - 1) % focusCount)
+	}
+	switch {
+	case !m.signedIn:
+		return m.handleSignInKey(key)
+	case m.typing:
+		return m.handleTypingKey(msg, key)
+	case m.helpOpen:
+		m.helpOpen = false
 		return nil
 	}
-	if m.focus == focusSearch {
-		return m.handleSearchKey(msg, key)
-	}
-	if selected, height := m.focusedList(); selected.navigate(key, height) {
+	if m.view == viewLyrics && m.scrollLyrics(key) {
 		return nil
+	}
+	if selected, height := m.activeList(); selected != nil && selected.navigate(key, height) {
+		return m.cursorMoved()
 	}
 
 	switch key {
-	case keySearch:
-		m.setFocus(focusSearch)
-	case keyLiked:
-		return m.loadLiked()
 	case keyQuit:
 		return tea.Quit
+	case keyHelp:
+		m.helpOpen = true
+	case keyNextView:
+		return m.switchView((m.view + 1) % viewCount)
+	case keyPrevView:
+		return m.switchView((m.view + viewCount - 1) % viewCount)
+	case "1", "2", "3", "4":
+		return m.switchView(view(key[0] - '1'))
+	case keySearch:
+		m.view = viewSearch
+		m.input.SetValue("")
+		m.startTyping()
+	case keyLyrics:
+		if m.view == viewLyrics {
+			return m.switchView(m.lastView)
+		}
+		m.lastView = m.view
+		return m.switchView(viewLyrics)
+	case keyBack, keyBackAlt:
+		m.openID = ""
 	case keyPause:
 		m.player.TogglePause()
 	case keySeekBack:
@@ -261,73 +462,284 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		if m.playlist.Back() {
 			return m.startCurrent()
 		}
+	case keyShuffle:
+		m.playlist.SetShuffle(!m.playlist.Shuffled)
+		m.refreshQueue()
+		return m.prefetchCmd()
+	case keyRepeat:
+		m.playlist.CycleRepeat()
+	case keyLike:
+		return m.toggleLike()
 	case keyEnqueue:
-		if m.focus == focusResults && len(m.tracks) > 0 {
-			m.playlist.Add(m.tracks[m.results.cursor])
-			return m.queueChanged()
+		if track, ok := m.highlighted(); ok {
+			m.playlist.Add(track)
+			return tea.Batch(m.queueChanged(), m.setNotice("Added to the queue", false))
 		}
 	case keyRemove:
-		if m.focus == focusQueue && len(m.playlist.Tracks) > 0 {
-			if m.playlist.Remove(m.queue.cursor) {
+		if m.view == viewQueue && len(m.playlist.Tracks) > 0 {
+			if m.playlist.Remove(m.queueList.cursor) {
 				return m.advance()
 			}
 			m.refreshQueue()
 		}
 	case "enter":
-		return m.playSelected()
+		return m.activate()
 	}
 	return nil
 }
 
-func (m *Model) handleSearchKey(msg tea.KeyPressMsg, key string) tea.Cmd {
+func (m *Model) handleTypingKey(msg tea.KeyPressMsg, key string) tea.Cmd {
 	switch key {
 	case "enter":
-		return m.submit(strings.TrimSpace(m.input.Value()))
-	case "esc":
-		m.setFocus(focusResults)
+		text := strings.TrimSpace(m.input.Value())
+		if text == "" {
+			return nil
+		}
+		m.stopTyping()
+		return m.submit(text)
+	case keyBack:
+		m.stopTyping()
 		return nil
+	case keyNextView:
+		return m.switchView((m.view + 1) % viewCount)
+	case keyPrevView:
+		return m.switchView((m.view + viewCount - 1) % viewCount)
 	}
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
 	return cmd
 }
 
-func (m *Model) playSelected() tea.Cmd {
-	switch {
-	case m.focus == focusResults && len(m.tracks) > 0:
-		m.playlist.PlayNow(m.tracks[m.results.cursor])
-		return m.startCurrent()
-	case m.focus == focusQueue && len(m.playlist.Tracks) > 0:
-		m.playlist.Jump(m.queue.cursor)
-		return m.startCurrent()
+func (m *Model) handleSignInKey(key string) tea.Cmd {
+	if m.signingIn {
+		return nil
+	}
+	switch key {
+	case "enter":
+		m.signingIn = true
+		m.signInError = ""
+		auth := m.auth
+		return func() tea.Msg { return signedInMsg{auth.SignIn()} }
+	case keyQuit:
+		return tea.Quit
 	}
 	return nil
 }
 
-func (m *Model) focusedList() (*list, int) {
-	if m.focus == focusQueue {
-		return &m.queue, m.queueHeight()
+func (m *Model) switchView(v view) tea.Cmd {
+	m.stopTyping()
+	m.view = v
+	switch v {
+	case viewSearch:
+		if len(m.results) == 0 {
+			m.startTyping()
+		}
+	case viewLyrics:
+		return m.ensureLyrics()
 	}
-	return &m.results, m.resultsHeight()
+	return nil
 }
 
-func (m *Model) setFocus(f focus) {
-	m.focus = f
-	if f == focusSearch {
-		m.input.Focus()
-	} else {
-		m.input.Blur()
+func (m *Model) startTyping() {
+	m.typing = true
+	m.input.Focus()
+}
+
+func (m *Model) stopTyping() {
+	m.typing = false
+	m.input.Blur()
+}
+
+// Lists.
+
+func (m *Model) opened() *collection {
+	if m.openID == "" {
+		return nil
+	}
+	return m.collections[m.openID]
+}
+
+func (m *Model) activeList() (*list, int) {
+	height := m.listHeight()
+	switch m.view {
+	case viewLibrary:
+		if open := m.opened(); open != nil {
+			return &open.list, height
+		}
+		return &m.libraryList, height
+	case viewSearch:
+		return &m.resultsList, height
+	case viewQueue:
+		return &m.queueList, height
+	}
+	return nil, 0
+}
+
+// highlighted returns the song under the cursor, outside the queue.
+func (m *Model) highlighted() (youtube.Track, bool) {
+	switch m.view {
+	case viewLibrary:
+		if open := m.opened(); open != nil && len(open.tracks) > 0 {
+			return open.tracks[open.list.cursor], true
+		}
+	case viewSearch:
+		if len(m.results) > 0 {
+			return m.results[m.resultsList.cursor], true
+		}
+	}
+	return youtube.Track{}, false
+}
+
+// cursorMoved arranges for the highlighted song to be looked up if the cursor
+// stays there, so that pressing Enter on it doesn't have to wait. Waiting a
+// moment first means holding an arrow key doesn't look up every row it passes.
+func (m *Model) cursorMoved() tea.Cmd {
+	if _, ok := m.highlighted(); !ok {
+		return nil
+	}
+	m.dwellSeq++
+	return m.after(dwellDelay, dwellMsg{m.dwellSeq})
+}
+
+func (m *Model) handleDwell(msg dwellMsg) tea.Cmd {
+	if msg.seq != m.dwellSeq {
+		return nil
+	}
+	if track, ok := m.highlighted(); ok {
+		return m.prefetch(track)
+	}
+	return nil
+}
+
+func (m *Model) prefetch(track youtube.Track) tea.Cmd {
+	source := m.source
+	return func() tea.Msg {
+		source.Prefetch(track)
+		return nil
 	}
 }
+
+func songRows(tracks []youtube.Track) []row {
+	rows := make([]row, len(tracks))
+	for i, track := range tracks {
+		rows[i] = row{title: track.Title, detail: track.Artist}
+	}
+	return rows
+}
+
+// activate does what Enter means on the highlighted row.
+func (m *Model) activate() tea.Cmd {
+	switch m.view {
+	case viewLibrary:
+		if open := m.opened(); open != nil {
+			if len(open.tracks) == 0 {
+				return nil
+			}
+			return m.playFrom(open.tracks, open.list.cursor, open.id)
+		}
+		if len(m.library) > 0 {
+			return m.openCollection(m.library[m.libraryList.cursor])
+		}
+	case viewSearch:
+		if len(m.results) > 0 {
+			// Just this song. The radio fills in what comes after it.
+			return m.playFrom(m.results[m.resultsList.cursor:m.resultsList.cursor+1], 0, "")
+		}
+	case viewQueue:
+		if len(m.playlist.Tracks) > 0 {
+			m.playlist.Jump(m.queueList.cursor)
+			return m.startCurrent()
+		}
+	}
+	return nil
+}
+
+func (m *Model) playFrom(tracks []youtube.Track, index int, source string) tea.Cmd {
+	m.playlist.Replace(tracks, index)
+	m.queueSource = source
+	return m.startCurrent()
+}
+
+// Library.
+
+func (m *Model) loadLibraryCmd() tea.Cmd {
+	source := m.source
+	return func() tea.Msg {
+		collections, err := source.Library()
+		return libraryMsg{collections, err}
+	}
+}
+
+func (m *Model) handleLibrary(msg libraryMsg) tea.Cmd {
+	if msg.err != nil {
+		return m.report(msg.err)
+	}
+	m.library = msg.collections
+	m.libraryLoaded = true
+	rows := make([]row, len(msg.collections))
+	for i, item := range msg.collections {
+		rows[i] = row{title: item.Title}
+	}
+	m.libraryList.setRows(rows, m.listHeight())
+	return nil
+}
+
+func (m *Model) openCollection(item youtube.Collection) tea.Cmd {
+	m.openID = item.ID
+	if existing := m.collections[item.ID]; existing != nil && !existing.stale {
+		return nil
+	}
+	open := &collection{id: item.ID, title: item.Title, seen: map[string]bool{}, loading: true}
+	m.collections[item.ID] = open
+	return m.pageCmd(open, "")
+}
+
+func (m *Model) pageCmd(open *collection, token string) tea.Cmd {
+	source, id := m.source, open.id
+	return func() tea.Msg {
+		page, err := source.Tracks(id, token)
+		return pageMsg{open, page, err}
+	}
+}
+
+// handlePage shows each batch as it arrives, so a long list can be used straight
+// away while the rest of it loads.
+func (m *Model) handlePage(msg pageMsg) tea.Cmd {
+	open := msg.collection
+	if m.collections[open.id] != open {
+		return nil
+	}
+	if msg.err != nil {
+		open.loading = false
+		return m.report(msg.err)
+	}
+	added := make([]youtube.Track, 0, len(msg.page.Tracks))
+	for _, track := range msg.page.Tracks {
+		if !open.seen[track.ID] {
+			open.seen[track.ID] = true
+			added = append(added, track)
+		}
+	}
+	open.tracks = append(open.tracks, added...)
+	open.list.setRows(songRows(open.tracks), m.listHeight())
+	if m.queueSource == open.id {
+		m.playlist.Add(added...)
+		m.refreshQueue()
+	}
+	if msg.page.Next != "" {
+		return m.pageCmd(open, msg.page.Next)
+	}
+	open.loading = false
+	return nil
+}
+
+// Search.
 
 func isURL(text string) bool {
 	return strings.HasPrefix(text, "https://") || strings.HasPrefix(text, "http://")
 }
 
 func (m *Model) submit(text string) tea.Cmd {
-	if text == "" {
-		return nil
-	}
 	source := m.source
 	if isURL(text) {
 		return func() tea.Msg {
@@ -337,20 +749,10 @@ func (m *Model) submit(text string) tea.Cmd {
 	}
 	m.searchSeq++
 	seq := m.searchSeq
-	m.resultsTitle = "Searching..."
+	m.searching = true
 	return func() tea.Msg {
 		tracks, err := source.Search(text)
-		return searchMsg{seq, "Results for " + text, tracks, err}
-	}
-}
-
-func (m *Model) loadLiked() tea.Cmd {
-	m.searchSeq++
-	seq, source := m.searchSeq, m.source
-	m.resultsTitle = "Loading liked songs..."
-	return func() tea.Msg {
-		tracks, err := source.Liked()
-		return searchMsg{seq, "Liked songs", tracks, err}
+		return searchMsg{seq, text, tracks, err}
 	}
 }
 
@@ -358,35 +760,34 @@ func (m *Model) handleSearch(msg searchMsg) tea.Cmd {
 	if msg.seq != m.searchSeq {
 		return nil
 	}
+	m.searching = false
 	if msg.err != nil {
-		m.resultsTitle = "Results"
-		return m.setNotice(msg.err.Error(), true)
+		return m.report(msg.err)
 	}
-	m.tracks = msg.tracks
-	m.resultsTitle = msg.title
-	rows := make([]string, len(msg.tracks))
-	for i, track := range msg.tracks {
-		rows[i] = trackRow(track)
+	m.results = msg.tracks
+	m.lastQuery = msg.query
+	m.resultsList.cursor = 0
+	m.resultsList.setRows(songRows(msg.tracks), m.listHeight())
+	if len(msg.tracks) == 0 {
+		m.startTyping()
+		return m.setNotice("No songs found.", true)
 	}
-	m.results.cursor = 0
-	m.results.setRows(rows, m.resultsHeight())
-	if len(rows) == 0 {
-		return m.setNotice("No results.", true)
-	}
-	m.setFocus(focusResults)
-	return nil
+	// The top result is by far the likeliest one to be played.
+	return m.prefetch(msg.tracks[0])
 }
 
 func (m *Model) handleLink(msg linkMsg) tea.Cmd {
 	if msg.err != nil {
-		return m.setNotice(msg.err.Error(), true)
+		return m.report(msg.err)
 	}
 	if len(msg.tracks) == 0 {
 		return m.setNotice("Nothing to play at that link.", true)
 	}
 	m.playlist.Add(msg.tracks...)
-	return tea.Batch(m.queueChanged(), m.setNotice(fmt.Sprintf("Added %d to the queue.", len(msg.tracks)), false))
+	return tea.Batch(m.queueChanged(), m.setNotice(fmt.Sprintf("Added %d to the queue", len(msg.tracks)), false))
 }
+
+// Playback.
 
 func (m *Model) queueChanged() tea.Cmd {
 	m.refreshQueue()
@@ -400,21 +801,17 @@ func (m *Model) queueChanged() tea.Cmd {
 }
 
 func (m *Model) refreshQueue() {
-	rows := make([]string, len(m.playlist.Tracks))
-	for i, track := range m.playlist.Tracks {
-		marker := "  "
-		if i == m.playlist.Index {
-			marker = "▶ "
-		}
-		rows[i] = marker + track.Title
-	}
-	m.queue.setRows(rows, m.queueHeight())
+	m.queueList.setRows(songRows(m.playlist.Tracks), m.listHeight())
 }
 
 func (m *Model) advance() tea.Cmd {
 	if m.playlist.Advance() {
 		return m.startCurrent()
 	}
+	return m.goIdle()
+}
+
+func (m *Model) goIdle() tea.Cmd {
 	m.loadToken++
 	m.active, m.loading = false, false
 	m.player.Stop()
@@ -424,68 +821,86 @@ func (m *Model) advance() tea.Cmd {
 
 func (m *Model) startCurrent() tea.Cmd {
 	m.loadToken++
-	m.active, m.loading, m.streaming = true, true, false
+	m.active, m.loading = true, true
+	m.retries = 0
+	m.watch = watchState{}
 	m.player.Stop()
 	m.refreshQueue()
 
 	track, _ := m.playlist.Current()
+	cmds := []tea.Cmd{m.locateCmd(track, 0), m.watchCmd(track)}
+	if m.view == viewLyrics {
+		cmds = append(cmds, m.ensureLyrics())
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *Model) locateCmd(track youtube.Track, start float64) tea.Cmd {
 	token, source := m.loadToken, m.source
 	return func() tea.Msg {
 		audio, err := source.Locate(track)
-		return fetchedMsg{token: token, audio: audio, err: err}
+		return locatedMsg{token, audio, start, err}
 	}
 }
 
-// downloadInstead replaces a stream that broke with a download of the same song,
-// carrying on from position.
-func (m *Model) downloadInstead(position float64) tea.Cmd {
-	m.loadToken++
-	m.loading, m.streaming = true, false
-	m.player.Stop()
-
-	track, _ := m.playlist.Current()
-	token, source := m.loadToken, m.source
-	download := func() tea.Msg {
-		path, err := source.Fetch(track)
-		return fetchedMsg{token: token, audio: youtube.Audio{Location: path}, start: max(position, 0), err: err}
+func (m *Model) watchCmd(track youtube.Track) tea.Cmd {
+	source := m.source
+	return func() tea.Msg {
+		watch, err := source.Watch(track)
+		return watchMsg{track.ID, watch, err}
 	}
-	return tea.Batch(m.setNotice("The stream stopped, so this song is downloading instead.", false), download)
 }
 
-func (m *Model) handleFetched(msg fetchedMsg) tea.Cmd {
+func (m *Model) handleLocated(msg locatedMsg) tea.Cmd {
 	if msg.token != m.loadToken {
 		return nil
 	}
 	if msg.err != nil {
-		return tea.Batch(m.setNotice(msg.err.Error(), true), m.advance())
+		return m.trackFailed(msg.err.Error())
 	}
-	m.loading, m.streaming = false, msg.audio.Stream
+	m.loading = false
 	// The last position read belongs to the previous song.
 	m.status.Position, m.status.Duration = -1, -1
-	switch {
-	case msg.audio.Stream:
-		m.player.LoadStream(msg.audio.Location, msg.audio.Headers)
-	case msg.start > 0:
-		m.player.LoadAt(msg.audio.Location, msg.start)
-	default:
-		m.player.Load(msg.audio.Location)
-	}
+	m.player.Play(msg.audio.URL, msg.audio.Headers, msg.start)
 	return m.prefetchCmd()
 }
 
-// prefetchCmd finds the next track's audio while the current one plays, so that
-// it starts straight away. Failures are ignored here and reported if the track
-// is actually played.
-func (m *Model) prefetchCmd() tea.Cmd {
-	track, ok := m.playlist.Upcoming()
-	if !ok {
-		return nil
+// trackFailed moves past a track that can't be played, unless so many have
+// failed in a row that carrying on would just burn through the queue.
+func (m *Model) trackFailed(reason string) tea.Cmd {
+	m.failures++
+	if m.failures >= maxFailuresInARow {
+		m.failures = 0
+		m.goIdle()
+		return m.setNotice("Playback stopped because several songs wouldn't play. Check your connection.", true)
 	}
+	return tea.Batch(m.setNotice(reason, true), m.advance())
+}
+
+// replaceStream gets a fresh stream for the current track after the old one broke
+// and carries on from position.
+func (m *Model) replaceStream(position float64) tea.Cmd {
+	m.retries++
+	m.loadToken++
+	m.loading = true
+	m.player.Stop()
+
+	track, _ := m.playlist.Current()
 	source := m.source
+	locate := m.locateCmd(track, max(position, 0))
 	return func() tea.Msg {
-		source.Locate(track)
-		return nil
+		source.Forget(track)
+		return locate()
 	}
+}
+
+// prefetchCmd finds the next track's audio while the current one plays, so that
+// it starts straight away.
+func (m *Model) prefetchCmd() tea.Cmd {
+	if track, ok := m.playlist.Upcoming(); ok {
+		return m.prefetch(track)
+	}
+	return nil
 }
 
 func (m *Model) statusCmd() tea.Cmd {
@@ -506,15 +921,25 @@ func (m *Model) handleStatus(msg statusMsg) tea.Cmd {
 	}
 	last := m.status
 	m.status = msg.status
+	if msg.status.Position > 1 && !m.loading {
+		m.failures = 0
+	}
 	// If the token changed, the user already moved on while this was in flight,
 	// and advancing again would skip a track.
-	if msg.status.Finished && msg.token == m.loadToken {
-		if m.streaming && (msg.status.Failed || m.cutOff(last)) {
-			return m.downloadInstead(last.Position)
-		}
-		return m.advance()
+	if !msg.status.Finished || msg.token != m.loadToken || !m.active {
+		return nil
 	}
-	return nil
+	broken := msg.status.Failed || m.cutOff(last)
+	switch {
+	case broken && m.retries < maxStreamRetries:
+		return m.replaceStream(last.Position)
+	case msg.status.Failed:
+		track, _ := m.playlist.Current()
+		return m.trackFailed("Couldn't play " + track.Title)
+	case m.playlist.Repeat == playlist.RepeatOne:
+		return m.startCurrent()
+	}
+	return m.advance()
 }
 
 // cutOff reports whether a stream that just ended stopped well short of the end
@@ -523,6 +948,171 @@ func (m *Model) cutOff(last player.Status) bool {
 	track, _ := m.playlist.Current()
 	length := max(last.Duration, float64(track.Duration))
 	return last.Position >= 0 && length > 0 && last.Position < length-cutOffMargin
+}
+
+func (m *Model) handleWatch(msg watchMsg) tea.Cmd {
+	track, ok := m.playlist.Current()
+	if !ok || track.ID != msg.trackID {
+		return nil
+	}
+	if errors.Is(msg.err, youtube.ErrSignedOut) {
+		return m.report(msg.err)
+	}
+	m.watch = watchState{done: true, lyricsID: msg.watch.LyricsID, liked: msg.watch.Liked}
+
+	var cmds []tea.Cmd
+	if _, more := m.playlist.Upcoming(); !more && m.playlist.Repeat == playlist.RepeatOff {
+		if radio := m.notQueued(msg.watch.Radio); len(radio) > 0 {
+			m.playlist.Add(radio...)
+			m.refreshQueue()
+			if !m.loading {
+				cmds = append(cmds, m.prefetchCmd())
+			}
+		}
+	}
+	if m.view == viewLyrics {
+		cmds = append(cmds, m.ensureLyrics())
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *Model) notQueued(tracks []youtube.Track) []youtube.Track {
+	queued := map[string]bool{}
+	for _, track := range m.playlist.Tracks {
+		queued[track.ID] = true
+	}
+	var fresh []youtube.Track
+	for _, track := range tracks {
+		if !queued[track.ID] {
+			fresh = append(fresh, track)
+		}
+	}
+	return fresh
+}
+
+// Likes.
+
+func (m *Model) toggleLike() tea.Cmd {
+	track, ok := m.playlist.Current()
+	if !ok || !m.active || !m.watch.done {
+		return nil
+	}
+	// Shown straight away, and undone if YouTube Music says no.
+	m.watch.liked = !m.watch.liked
+	liked, source := m.watch.liked, m.source
+	return func() tea.Msg {
+		return likedMsg{track.ID, liked, source.SetLiked(track, liked)}
+	}
+}
+
+func (m *Model) handleLiked(msg likedMsg) tea.Cmd {
+	if msg.err != nil {
+		if track, ok := m.playlist.Current(); ok && track.ID == msg.trackID {
+			m.watch.liked = !msg.liked
+		}
+		return m.report(msg.err)
+	}
+	if liked := m.collections[youtube.LikedSongsID]; liked != nil {
+		liked.stale = true
+	}
+	if msg.liked {
+		return m.setNotice("Added to your liked songs", false)
+	}
+	return m.setNotice("Removed from your liked songs", false)
+}
+
+// Lyrics.
+
+// ensureLyrics fetches the current song's lyrics if they're not there yet. It
+// needs the song's details first, so handleWatch calls it again when they arrive.
+func (m *Model) ensureLyrics() tea.Cmd {
+	track, ok := m.playlist.Current()
+	if !ok || !m.active {
+		return nil
+	}
+	if m.lyrics.trackID != track.ID || m.lyrics.status == lyricsFailed {
+		m.lyrics = lyricsState{trackID: track.ID, status: lyricsWaiting}
+	}
+	if m.lyrics.status != lyricsWaiting || !m.watch.done {
+		return nil
+	}
+	m.lyrics.status = lyricsLoading
+	source, id := m.source, m.watch.lyricsID
+	return func() tea.Msg {
+		found, err := source.Find(track, id)
+		return lyricsMsg{track.ID, found, err}
+	}
+}
+
+func (m *Model) handleLyrics(msg lyricsMsg) tea.Cmd {
+	if msg.trackID != m.lyrics.trackID {
+		return nil
+	}
+	switch {
+	case msg.err == nil:
+		m.lyrics.status = lyricsReady
+		m.lyrics.data = msg.lyrics
+	case errors.Is(msg.err, youtube.ErrSignedOut):
+		return m.report(msg.err)
+	case errors.Is(msg.err, lyrics.ErrNotFound):
+		m.lyrics.status = lyricsMissing
+	default:
+		m.lyrics.status = lyricsFailed
+	}
+	return nil
+}
+
+// scrollLyrics moves through untimed lyrics. Timed ones scroll by themselves.
+func (m *Model) scrollLyrics(key string) bool {
+	if m.lyrics.status != lyricsReady || m.lyrics.data.Synced {
+		return false
+	}
+	height := m.listHeight()
+	offset := m.lyrics.offset
+	switch key {
+	case "up", "k":
+		offset--
+	case "down", "j":
+		offset++
+	case "pgup":
+		offset -= height
+	case "pgdown":
+		offset += height
+	case "home":
+		offset = 0
+	case "end":
+		offset = len(m.lyricRows(m.contentWidth()))
+	default:
+		return false
+	}
+	m.lyrics.offset = max(min(offset, len(m.lyricRows(m.contentWidth()))-height), 0)
+	return true
+}
+
+// Sign-in.
+
+func (m *Model) handleSignedIn(msg signedInMsg) tea.Cmd {
+	m.signingIn = false
+	if msg.err != nil {
+		m.signInError = msg.err.Error()
+		return nil
+	}
+	m.signedIn = true
+	m.signInError = ""
+	m.collections = map[string]*collection{}
+	m.openID = ""
+	return m.begin()
+}
+
+// report shows an error, or the sign-in screen if the session has run out.
+func (m *Model) report(err error) tea.Cmd {
+	if errors.Is(err, youtube.ErrSignedOut) {
+		m.signedIn = false
+		m.signInError = "Your sign-in has expired. Please sign in again."
+		m.stopTyping()
+		return m.goIdle()
+	}
+	return m.setNotice(err.Error(), true)
 }
 
 func (m *Model) updateCmd() tea.Cmd {

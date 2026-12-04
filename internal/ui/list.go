@@ -1,13 +1,19 @@
 package ui
 
+// row is one line of a list: a title and, optionally, a little about it.
+type row struct {
+	title  string
+	detail string
+}
+
 // list is a scrolling list of rows with a highlighted one.
 type list struct {
-	rows   []string
+	rows   []row
 	cursor int
 	offset int // The first visible row.
 }
 
-func (l *list) setRows(rows []string, height int) {
+func (l *list) setRows(rows []row, height int) {
 	l.rows = rows
 	l.clamp(height)
 }
@@ -27,9 +33,9 @@ func (l *list) clamp(height int) {
 // navigate handles the movement keys, reporting whether key was one of them.
 func (l *list) navigate(key string, height int) bool {
 	switch key {
-	case "up":
+	case "up", "k":
 		l.cursor--
-	case "down":
+	case "down", "j":
 		l.cursor++
 	case "pgup":
 		l.cursor -= height
@@ -46,18 +52,32 @@ func (l *list) navigate(key string, height int) bool {
 	return true
 }
 
-func (l *list) render(width, height int, focused bool) []string {
+// render draws the visible rows. playing says which row is the song playing now,
+// and can be nil.
+func (l *list) render(width, height int, playing func(int) bool) []string {
 	lines := make([]string, 0, height)
 	for i := l.offset; i < len(l.rows) && len(lines) < height; i++ {
-		line := fit(l.rows[i], width)
-		switch {
-		case i != l.cursor:
-		case focused:
-			line = styleRow.Render(line)
-		default:
-			line = styleRowDim.Render(line)
-		}
-		lines = append(lines, line)
+		lines = append(lines, renderRow(l.rows[i], i == l.cursor, playing != nil && playing(i), width))
 	}
 	return lines
+}
+
+func renderRow(r row, selected, playing bool, width int) string {
+	title := r.title
+	if playing {
+		title = "♪ " + title
+	}
+	marker := "  "
+	switch {
+	case selected:
+		marker = styleSelected.Render("› ")
+		title = styleSelected.Render(title)
+	case playing:
+		title = styleAccent.Render(title)
+	}
+	line := marker + title
+	if r.detail != "" {
+		line += styleMuted.Render(" · " + r.detail)
+	}
+	return fit(line, width)
 }
